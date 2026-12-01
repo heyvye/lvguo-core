@@ -198,6 +198,10 @@ def main():
     )
 
     class_files = list((build_dir / "classes").rglob("*.class"))
+    # Windows 命令行长度上限约 32K，class 文件多了直接传给 d8 会报 WinError 206：
+    # 先打成一个 jar 再交给 d8，Linux/macOS 上同样可用。
+    classes_jar = build_dir / "classes.jar"
+    run(exe(java_bin, "jar"), "cf", classes_jar, "-C", build_dir / "classes", ".")
     run(
         exe(java_bin, "java"),
         "-cp", bt / "lib/d8.jar",
@@ -205,7 +209,7 @@ def main():
         "--min-api", "23",
         "--lib", platform_jar,
         "--output", build_dir / "dexout",
-        *class_files,
+        classes_jar,
         *jars,
     )
 
