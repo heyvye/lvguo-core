@@ -503,7 +503,8 @@ public class RootActivity extends ink.pengfei.lvguo.PlaybackHostActivity {
             case TAB_FILTER:
                 return new FilterPage(false);
             case TAB_SEARCH:
-                return new SearchPage();
+                return ink.pengfei.lvguo.App.prefs().getInt("search_page", 0) == 1
+                        ? new ink.pengfei.lvguo.ui.page.FastSearchPage() : new SearchPage();
             case TAB_ME:
                 return new MePage();
             case TAB_MINE:
