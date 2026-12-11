@@ -492,8 +492,10 @@ public class PlaybackHostActivity extends Activity implements SurfaceHolder.Call
         // recreate 后 intent 里的 vid 还是切换前那一集的，用 override 保证落在当前集。
         final String id=seriesId,vid=restartVidOverride!=null?restartVidOverride:playbackIntent().getStringExtra(EXTRA_VID);
         final int selected=index,episodeNo=restartVidOverride!=null?restartEpisodeNoOverride:playbackIntent().getIntExtra(EXTRA_EPISODE_NO,1),request=++sequence;
-        Repo.Detail memory=Repo.memoryDetail(id);
-        if(memory!=null){applyLoadedSeries(memory,selected,vid,episodeNo);return;}
+        // 首帧用「允许陈旧」的快照立刻上屏：详情缓存 60 秒到期后，进播放器不该先转圈等一次回源。
+        // 上屏后再在后台补一次重取，把新上线的末尾集数补进选集面板（见 refreshSeriesQuietly）。
+        Repo.Detail memory=Repo.cachedDetail(id);
+        if(memory!=null){applyLoadedSeries(memory,selected,vid,episodeNo);refreshSeriesQuietly(id);return;}
         setLoading(true,"正在载入剧集…");
         App.io().execute(()->{
             try {
@@ -510,6 +512,29 @@ public class PlaybackHostActivity extends Activity implements SurfaceHolder.Call
                 }else showError(request,ink.pengfei.lvguo.media.PlaybackError.of(ink.pengfei.lvguo.media.PlaybackError.online(this)
                         ?ink.pengfei.lvguo.media.PlaybackError.Kind.SERIES:ink.pengfei.lvguo.media.PlaybackError.Kind.OFFLINE,error));
             });}
+        });
+    }
+    /**
+     * 首帧用陈旧快照上屏后，后台重取一次详情，把新上线的集数补进选集面板。
+     *
+     * <p>只在「本剧只是末尾新增了集数」且选集面板未打开时替换列表：中间的集被替换或重排一律
+     * 不认（{@link Repo#tailGrew}），避免播放中以集数下标定位的当前集错位。失败静默保留现有数据。
+     */
+    private void refreshSeriesQuietly(final String id){
+        App.io().execute(()->{
+            Repo.Detail fresh;
+            try{ fresh=Repo.detail(id); }catch(Exception ignored){ return; }
+            if(fresh==null || fresh.episodes.isEmpty())return;
+            ui.post(()->{
+                if(destroyed || !id.equals(seriesId) || isEpisodeOpen())return;
+                if(episodes==null || episodes.isEmpty())return;
+                if(!Repo.tailGrew(episodes,fresh.episodes)){seriesDetail=fresh;return;}
+                String curVid=episodes.get(Math.max(0,Math.min(index,episodes.size()-1))).vid;
+                seriesDetail=fresh;
+                episodes=fresh.episodes;
+                for(int n=0;n<episodes.size();n++)if(curVid.equals(episodes.get(n).vid)){index=n;break;}
+                refreshFeedInfo();
+            });
         });
     }
     private boolean feedHadHistory, feedHistoryCommitted;
@@ -1561,13 +1586,50 @@ public class PlaybackHostActivity extends Activity implements SurfaceHolder.Call
     private void onEpisodeComplete(){
         savePlaybackPosition();
         ink.pengfei.lvguo.net.LibrarySync.flushProgress();
-        if(!feedMode && !degraded && episodes!=null && index+1>=episodes.size()){
+        final boolean atTail=episodes!=null && !degraded && index+1>=episodes.size();
+        if(atTail){
             final int request=sequence;
-            ink.pengfei.lvguo.ui.widget.FavoriteActions.onCompleted(this,seriesId,episodes.size(),()->{
-                if(!destroyed && request==sequence){paintFavorite();continueAfterEpisodeComplete();}
-            });return;
+            Runnable next=()->{if(!destroyed && request==sequence)refreshTailThenContinue(request);};
+            if(!feedMode){
+                ink.pengfei.lvguo.ui.widget.FavoriteActions.onCompleted(this,seriesId,episodes.size(),()->{
+                    if(!destroyed && request==sequence){paintFavorite();next.run();}
+                });return;
+            }
+            next.run();
+            return;
         }
         continueAfterEpisodeComplete();
+    }
+    /**
+     * 本剧播到最后一集后，先重取一次详情再决定「有没有下一集 / 下一季」。
+     *
+     * <p>{@code Repo.retryDetail} 会绕过宿主内存缓存；core 自身的详情缓存 600 秒到期后就会真正回源，
+     * 所以看完一季（通常二十分钟以上）时这次重取能拿到刚上线的新集，避免明明还有新集却直接跳下一季。
+     * 网络慢时最多等 {@link #TAIL_REFRESH_TIMEOUT_MS}，超时按旧数据继续，绝不卡住播放收尾。
+     */
+    private void refreshTailThenContinue(final int request){
+        final String id=seriesId;
+        App.io().execute(()->{
+            final Repo.Detail fresh=fetchDetailWithin(id,TAIL_REFRESH_TIMEOUT_MS);
+            ui.post(()->{
+                if(destroyed || request!=sequence)return;
+                if(fresh!=null && !fresh.episodes.isEmpty()){
+                    seriesDetail=fresh;
+                    if(Repo.tailGrew(episodes,fresh.episodes))episodes=fresh.episodes;
+                }
+                continueAfterEpisodeComplete();
+            });
+        });
+    }
+    /** 播完收尾时最多等这么久的新集检测；上游抖动时宁可按旧数据继续，也不让用户干等。 */
+    private static final long TAIL_REFRESH_TIMEOUT_MS=3000L;
+    /** 在独立线程里重取详情并限时等待，超时即放弃（底层请求继续跑完会自己写回缓存）。 */
+    private Repo.Detail fetchDetailWithin(final String id,long timeoutMs){
+        java.util.concurrent.Future<Repo.Detail> task=App.pool().submit(()->{
+            try{return Repo.retryDetail(id);}catch(Exception ignored){return null;}
+        });
+        try{return task.get(timeoutMs,java.util.concurrent.TimeUnit.MILLISECONDS);}
+        catch(Exception ignored){task.cancel(true);return null;}
     }
     private void continueAfterEpisodeComplete(){
         if(feedMode){   // 刷剧：没换剧就接着放本剧下一集；整部放完换下一部

@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,21 @@ public final class Repo {
     public static final int DEVICE_LEVEL_H265 = 2;
 
     private static final int MAX_MEM_CACHE = 256;
+
+    /**
+     * 详情 / 分季元数据在宿主侧的缓存寿命。
+     *
+     * <p>core 内部对 {@code detail} / {@code seasons} 自带 600 秒缓存（从写入时算起，命中不续期），
+     * 到期后 core 会真正回源上游。宿主这层如果永久缓存，就会把 core 每次刷新的结果冻结住，
+     * 表现为「剧集更新后必须杀进程重启才能看到新集」。
+     *
+     * <p>因此宿主 TTL 必须明显短于 core 的 600 秒：这样 core 一过期，宿主的下一次请求就能拿到
+     * 新数据，用户最坏等待约「10 分钟 + 一个宿主 TTL」。若把宿主 TTL 也设成 600 秒，两者相位
+     * 错开时最坏会拖到 20 分钟，所以这里取 60 秒（命中时走 core 内存缓存，几乎零成本）。
+     */
+    private static final long DETAIL_TTL_MS = 60_000L;
+    private static final long SEASON_TTL_MS = 60_000L;
+
     private static final Map<String, Detail> DETAIL_CACHE = new LinkedHashMap<String, Detail>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Detail> eldest) {
@@ -43,6 +59,9 @@ public final class Repo {
             return size() > MAX_MEM_CACHE;
         }
     };
+    /** 详情 / 分季缓存的写入时刻（与缓存同生命周期，用于 TTL 判断）。 */
+    private static final Map<String, Long> DETAIL_CACHE_TS = new HashMap<>();
+    private static final Map<String, Long> SEASON_CACHE_TS = new HashMap<>();
     private static final Map<String, List<Gear>> PLAY_CACHE = new LinkedHashMap<String, List<Gear>>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, List<Gear>> eldest) {
@@ -115,12 +134,31 @@ public final class Repo {
         return list;
     }
 
+    /**
+     * 允许陈旧的详情快照：只用于首帧、封面、历史等展示用途，不参与「是否该重新取数」的判断。
+     *
+     * <p>{@code Store}、{@code MePage}、{@code HomePage} 依赖它「手头有什么就用什么」，
+     * 所以这里**不做 TTL 判断**；需要判断新鲜度请用 {@link #memoryDetail(String)}。
+     */
     public static synchronized Detail cachedDetail(String seriesId) {
         return seriesId == null ? null : DETAIL_CACHE.get(seriesId);
     }
 
+    /** 仍在 TTL 内的详情快照；过期则清理并返回 null，调用方应重新向 core 取数。 */
     public static synchronized Detail memoryDetail(String seriesId) {
-        return cachedDetail(seriesId);
+        if (seriesId == null) return null;
+        Detail hit = DETAIL_CACHE.get(seriesId);
+        if (hit == null) {
+            DETAIL_CACHE_TS.remove(seriesId);
+            return null;
+        }
+        Long at = DETAIL_CACHE_TS.get(seriesId);
+        if (at == null || android.os.SystemClock.elapsedRealtime() - at >= DETAIL_TTL_MS) {
+            DETAIL_CACHE.remove(seriesId);
+            DETAIL_CACHE_TS.remove(seriesId);
+            return null;
+        }
+        return hit;
     }
 
     public static Detail detail(String seriesId) throws Exception {
@@ -176,6 +214,7 @@ public final class Repo {
         if (d.episodeCount <= 0) d.episodeCount = d.episodes.size();
         synchronized (Repo.class) {
             DETAIL_CACHE.put(seriesId, d);
+            DETAIL_CACHE_TS.put(seriesId, android.os.SystemClock.elapsedRealtime());
         }
         return d;
     }
@@ -200,8 +239,21 @@ public final class Repo {
         return fetchSeasons(seriesId, true);
     }
 
+    /** 仍在 TTL 内的分季快照（仅用于选集面板首帧，避免骨架屏闪烁）；过期返回 null 触发重取。 */
     public static synchronized List<Season> cachedSeasonsQuick(String seriesId, String albumId) {
-        return seriesId == null ? null : SEASON_CACHE.get(seriesId);
+        if (seriesId == null) return null;
+        List<Season> hit = SEASON_CACHE.get(seriesId);
+        if (hit == null) {
+            SEASON_CACHE_TS.remove(seriesId);
+            return null;
+        }
+        Long at = SEASON_CACHE_TS.get(seriesId);
+        if (at == null || android.os.SystemClock.elapsedRealtime() - at >= SEASON_TTL_MS) {
+            SEASON_CACHE.remove(seriesId);
+            SEASON_CACHE_TS.remove(seriesId);
+            return null;
+        }
+        return hit;
     }
 
     private static List<Season> fetchSeasons(String seriesId, boolean quick) throws Exception {
@@ -224,9 +276,27 @@ public final class Repo {
             }
         }
         if (!out.isEmpty() && seriesId != null) {
-            synchronized (Repo.class) { SEASON_CACHE.put(seriesId, out); }
+            synchronized (Repo.class) {
+                SEASON_CACHE.put(seriesId, out);
+                SEASON_CACHE_TS.put(seriesId, android.os.SystemClock.elapsedRealtime());
+            }
         }
         return out;
+    }
+
+    /**
+     * 新列表是否只是在末尾追加了集数（前面各集的 vid 完全一致）。
+     *
+     * <p>播放中用新详情覆盖 {@code episodes} 前必须过这一关：只有「纯追加」才安全，
+     * 否则按下标定位的当前集会错位。中间的集被替换或重排一律不认。
+     */
+    public static boolean tailGrew(List<Episode> oldList, List<Episode> newList) {
+        if (oldList == null || newList == null || newList.size() <= oldList.size()) return false;
+        for (int i = 0; i < oldList.size(); i++) {
+            Episode old = oldList.get(i), next = newList.get(i);
+            if (old == null || next == null || !old.vid.equals(next.vid)) return false;
+        }
+        return true;
     }
 
     public static synchronized void invalidatePlay(String vid) {

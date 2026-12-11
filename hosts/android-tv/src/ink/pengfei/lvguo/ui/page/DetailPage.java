@@ -70,7 +70,16 @@ public class DetailPage extends Page {
     private int mContinueIndex = 0;
     private ink.pengfei.lvguo.ui.widget.CoverBackdrop detailBackdrop;
     private int mNavId;
+    /**
+     * 每个专辑已渲染过的分季列表。
+     *
+     * <p>DetailPage 实例在整个进程内复用（RootActivity 只 new 一次），如果这份记忆永不过期，
+     * 新上线的季就永远刷不出来。因此与 {@code Repo} 的分季缓存同寿命（60 秒），
+     * 过期后回落 {@code Repo.seasonsQuick} 重新取数。
+     */
     private final java.util.Map<String,java.util.List<Repo.Season>> knownSeasonLists=new java.util.HashMap<>();
+    private final java.util.Map<String,Long> knownSeasonListsAt=new java.util.HashMap<>();
+    private static final long KNOWN_SEASONS_TTL_MS=60_000L;
 
     @Override
     protected View build() {
@@ -735,7 +744,12 @@ public class DetailPage extends Page {
         }
         final String id=mSeriesId,album=mDetail.relatedAlbumId;final int generation=loadGeneration;
         java.util.List<Repo.Season> known=knownSeasonLists.get(album);
-        if(known!=null){renderSeasonTabs(known);return false;}
+        if(known!=null){
+            Long at=knownSeasonListsAt.get(album);
+            if(at!=null && android.os.SystemClock.elapsedRealtime()-at<KNOWN_SEASONS_TTL_MS){renderSeasonTabs(known);return false;}
+            // 过期：忘掉这份记忆，走下面的重新取数，别把新上线的季挡在外面
+            knownSeasonLists.remove(album);knownSeasonListsAt.remove(album);
+        }
         if (album.equals(mSeasonRequestAlbum)) {
             if (mSeasonRequestPending) return true;
             if (mSeasonRequestResolved) {
@@ -755,7 +769,7 @@ public class DetailPage extends Page {
                     if(generation!=loadGeneration || !id.equals(mSeriesId))return;
                     mSeasonRequestPending=false;
                     mSeasonRequestResolved=true;
-                    if(seasons!=null&&!seasons.isEmpty())knownSeasonLists.put(album,new java.util.ArrayList<>(seasons));
+                    if(seasons!=null&&!seasons.isEmpty()){knownSeasonLists.put(album,new java.util.ArrayList<>(seasons));knownSeasonListsAt.put(album,android.os.SystemClock.elapsedRealtime());}
                     renderSeasonTabs(seasons);
                     // Publish the episode grid only after the season request has settled.
                     render();
