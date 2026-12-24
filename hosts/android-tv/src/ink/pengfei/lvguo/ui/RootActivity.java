@@ -176,7 +176,22 @@ public class RootActivity extends ink.pengfei.lvguo.PlaybackHostActivity {
                 }
             });
         }
-        if(!toFeed && !launchedPicker)maybeShowLoginPrompt();
+        // 升级后询问：尝试新功能配置还是保持原来的用法。弹了它就不再叠加登录提示和启动续播。
+        boolean showRelease = false;
+        if(!toFeed && !afterRest && !launchedPicker && mPendingOpenDetail==null
+                && ink.pengfei.lvguo.ui.widget.ReleasePrompt.hasPending(this)){
+            showRelease = true;
+            loginPromptChecked = true;
+            mRoot.post(()->{
+                if(mResumed && !isFinishing() && !isDestroyed() && !isOverlayOpen() && !ink.pengfei.lvguo.care.RestMode.isResting()
+                        && ink.pengfei.lvguo.ui.widget.ReleasePrompt.showPendingIfAny(this,()->{
+                            if(mCur==TAB_HOME && mPages[TAB_HOME]!=null)mPages[TAB_HOME].focusFirst();
+                        })) return;
+                loginPromptChecked = false;
+                maybeShowLoginPrompt();
+            });
+        }
+        if(!toFeed && !launchedPicker && !showRelease)maybeShowLoginPrompt();
         if(mPendingOpenDetail!=null){
             final DetailOpenRequest pending=mPendingOpenDetail;
             mPendingOpenDetail=null;
@@ -185,7 +200,7 @@ public class RootActivity extends ink.pengfei.lvguo.PlaybackHostActivity {
         }
         // 启动续播：上次没看完的剧（弹窗询问 / 直接续播 / 不提示，见设置 → 播放）
         // 强制休息结束回到首页时不续播（需求：休息结束不自动恢复之前的视频）
-        if(!afterRest && !launchedPicker)
+        if(!afterRest && !launchedPicker && !showRelease)
             mRoot.post(()->ink.pengfei.lvguo.ui.widget.ResumePrompt.afterHistoryReady(this,
                     ()->mResumed && mCur==TAB_HOME && !isOverlayOpen() && !ink.pengfei.lvguo.care.RestMode.isResting()));
     }

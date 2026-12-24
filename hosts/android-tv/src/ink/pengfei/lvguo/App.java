@@ -39,8 +39,10 @@ public final class App extends Application {
             android.content.pm.PackageInfo packageInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
             int version = android.os.Build.VERSION.SDK_INT >= 28
                     ? (int) packageInfo.getLongVersionCode() : packageInfo.versionCode;
-            if (mPrefs.getInt("last_seen_app_version", 0) != version)
+            int previous = mPrefs.getInt("last_seen_app_version", 0);
+            if (previous != version)
                 mPrefs.edit().putInt("last_seen_app_version", version).remove("update_last_check").commit();
+            ink.pengfei.lvguo.ui.widget.ReleasePrompt.onAppStart(mPrefs, previous, version);
         } catch (Exception ignored) { }
 
         // 0.2.4 and older caches trusted any MP4 over 1 KiB. Drop only media/temp files once;
